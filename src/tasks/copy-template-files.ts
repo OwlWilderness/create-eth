@@ -1,0 +1,393 @@
+import { execa } from "execa";
+import type { ExternalExtension, Options, SolidityFramework, TemplateDescriptor } from "../types";
+import { findFilesRecursiveSync } from "../utils/find-files-recursively";
+import { mergePackageJson } from "../utils/merge-package-json";
+import fs from "fs";
+import { pathToFileURL } from "url";
+import ncp from "ncp";
+import path from "path";
+import { promisify } from "util";
+import link from "../utils/link";
+import { getArgumentFromExternalExtensionOption } from "../utils/external-extensions";
+import {
+  BASE_DIR,
+  SOLIDITY_FRAMEWORKS,
+  SOLIDITY_FRAMEWORKS_DIR,
+  EXAMPLE_CONTRACTS_DIR,
+  GLOBAL_ARGS_DEFAULTS,
+} from "../utils/consts";
+
+const EXTERNAL_EXTENSION_TMP_DIR = "tmp-external-extension";
+
+const copy = promisify(ncp);
+// `copy` duplicates files; `link` symlinks them (dev mode). Both share ncp's signature.
+type CopyOrLink = typeof copy;
+
+const isTemplateRegex = /([^/\\]*?)\.template\./;
+const isPackageJsonRegex = /package\.json/;
+const isYarnLockRegex = /yarn\.lock/;
+const isConfigRegex = /([^/\\]*?)\\config\.json/;
+const isArgsRegex = /([^/\\]*?)\.args\./;
+const isSolidityFrameworkFolderRegex = /solidity-frameworks$/;
+const isPackagesFolderRegex = /packages$/;
+const isDeployedContractsRegex = /packages\/nextjs\/contracts\/deployedContracts\.ts/;
+
+// Absolute paths of every template source for the chosen options. `null`/`undefined` means "not used".
+type SourcePaths = {
+  base: string;
+  solidityFramework: string | null;
+  exampleContracts: string | null;
+  externalExtension: string | undefined;
+};
+
+const getSolidityFrameworkPath = (solidityFramework: SolidityFramework, templatesDirectory: string) =>
+  path.resolve(templatesDirectory, SOLIDITY_FRAMEWORKS_DIR, solidityFramework);
+
+// Resolves where the external extension lives: a local folder in dev mode, otherwise the cloned tmp dir.
+const getExternalExtensionPath = (options: Options, templateDir: string, targetDir: string): string | undefined => {
+  const { externalExtension, dev: isDev } = options;
+  if (!externalExtension) {
+    return undefined;
+  }
+  if (isDev) {
+    return typeof externalExtension === "string"
+      ? path.join(templateDir, "../externalExtensions", externalExtension, "extension")
+      : undefined;
+  }
+  return path.join(targetDir, EXTERNAL_EXTENSION_TMP_DIR, "extension");
+};
+
+const copyBaseFiles = async (basePath: string, targetDir: string, { dev: isDev }: Options, copyOrLink: CopyOrLink) => {
+  await copyOrLink(basePath, targetDir, {
+    clobber: false,
+    filter: fileName => {
+      const isTemplate = isTemplateRegex.test(fileName);
+
+      const isYarnLock = isYarnLockRegex.test(fileName);
+      const isDeployedContracts = isDeployedContractsRegex.test(fileName);
+      const isPackageJson = isPackageJsonRegex.test(fileName);
+      const skipDevOnly = isDev && (isYarnLock || isDeployedContracts || isPackageJson);
+
+      return !isTemplate && !skipDevOnly;
+    },
+  });
+
+  if (isDev) {
+    // We don't want symlink below files in dev mode
+    const baseYarnLockPaths = findFilesRecursiveSync(basePath, path => isYarnLockRegex.test(path));
+    baseYarnLockPaths.forEach(yarnLockPath => {
+      const partialPath = yarnLockPath.split(basePath)[1];
+      void copy(path.join(basePath, partialPath), path.join(targetDir, partialPath));
+    });
+
+    const basePackageJsonPaths = findFilesRecursiveSync(basePath, path => isPackageJsonRegex.test(path));
+    basePackageJsonPaths.forEach(packageJsonPath => {
+      const partialPath = packageJsonPath.split(basePath)[1];
+      mergePackageJson(path.join(targetDir, partialPath), path.join(basePath, partialPath));
+    });
+
+    const baseDeployedContractsPaths = findFilesRecursiveSync(basePath, path => isDeployedContractsRegex.test(path));
+    baseDeployedContractsPaths.forEach(deployedContractsPath => {
+      const partialPath = deployedContractsPath.split(basePath)[1];
+      void copy(path.join(basePath, partialPath), path.join(targetDir, partialPath));
+    });
+  }
+};
+
+const isUnselectedSolidityFrameworkFile = ({
+  path,
+  solidityFramework,
+}: {
+  path: string;
+  solidityFramework: SolidityFramework | null;
+}) => {
+  const unselectedSolidityFrameworks = [SOLIDITY_FRAMEWORKS.FOUNDRY, SOLIDITY_FRAMEWORKS.HARDHAT].filter(
+    sf => sf !== solidityFramework,
+  );
+  return unselectedSolidityFrameworks.map(sf => new RegExp(`${sf}`)).some(sfregex => sfregex.test(path));
+};
+
+const copyExtensionFiles = async (
+  { solidityFramework }: Options,
+  extensionPath: string,
+  targetDir: string,
+  copyOrLink: CopyOrLink,
+) => {
+  // copy (or link if dev) root files
+  await copyOrLink(extensionPath, path.join(targetDir), {
+    clobber: false,
+    filter: path => {
+      const isConfig = isConfigRegex.test(path);
+      const isArgs = isArgsRegex.test(path);
+      const isSolidityFrameworkFolder = isSolidityFrameworkFolderRegex.test(path) && fs.lstatSync(path).isDirectory();
+      const isPackagesFolder = isPackagesFolderRegex.test(path) && fs.lstatSync(path).isDirectory();
+      const isTemplate = isTemplateRegex.test(path);
+      const isPackageJson = isPackageJsonRegex.test(path);
+      const shouldSkip =
+        isConfig || isArgs || isTemplate || isPackageJson || isSolidityFrameworkFolder || isPackagesFolder;
+      return !shouldSkip;
+    },
+  });
+
+  // merge root package.json
+  mergePackageJson(path.join(targetDir, "package.json"), path.join(extensionPath, "package.json"));
+
+  const extensionPackagesPath = path.join(extensionPath, "packages");
+  const hasPackages = fs.existsSync(extensionPackagesPath);
+  if (hasPackages) {
+    // copy extension packages files
+    await copyOrLink(extensionPackagesPath, path.join(targetDir, "packages"), {
+      clobber: false,
+      filter: path => {
+        const isArgs = isArgsRegex.test(path);
+        const isTemplate = isTemplateRegex.test(path);
+        const isPackageJson = isPackageJsonRegex.test(path);
+
+        const isUnselectedSolidityFramework = isUnselectedSolidityFrameworkFile({ path, solidityFramework });
+
+        const shouldSkip = isArgs || isTemplate || isPackageJson || isUnselectedSolidityFramework;
+
+        return !shouldSkip;
+      },
+    });
+
+    // copy each package's package.json
+    const extensionPackages = fs.readdirSync(extensionPackagesPath);
+    extensionPackages.forEach(packageName => {
+      const isUnselectedSolidityFramework = isUnselectedSolidityFrameworkFile({
+        path: path.join(targetDir, "packages", packageName, "package.json"),
+        solidityFramework,
+      });
+
+      if (isUnselectedSolidityFramework) {
+        return;
+      }
+
+      mergePackageJson(
+        path.join(targetDir, "packages", packageName, "package.json"),
+        path.join(extensionPath, "packages", packageName, "package.json"),
+      );
+
+      if (packageName === solidityFramework) {
+        mergePackageJson(
+          path.join(targetDir, "package.json"),
+          path.join(extensionPath, "packages", packageName, "root.package.json"),
+        );
+      }
+    });
+  }
+};
+
+// Builds template descriptors for every `*.template.*` file under `dir` (no-op when `dir` is unset).
+const collectTemplateDescriptors = (dir: string | null | undefined, source: string): TemplateDescriptor[] =>
+  dir
+    ? findFilesRecursiveSync(dir, filePath => isTemplateRegex.test(filePath)).map(templatePath => ({
+        path: templatePath,
+        fileUrl: pathToFileURL(templatePath).href,
+        relativePath: templatePath.split(dir)[1],
+        source,
+      }))
+    : [];
+
+// Returns the file URL of the args file matching `argsPath` in `dir`, or `null` when missing.
+const collectArgsFileUrl = (dir: string | null | undefined, argsPath: string): string | null => {
+  if (!dir) {
+    return null;
+  }
+  const argsFilePath = path.join(dir, argsPath);
+  return fs.existsSync(argsFilePath) ? pathToFileURL(argsFilePath).href : null;
+};
+
+const processTemplatedFiles = async (options: Options, paths: SourcePaths, targetDir: string) => {
+  const { solidityFramework, externalExtension, dev: isDev } = options;
+
+  const externalExtensionSource = externalExtension
+    ? `external extension ${isDev ? (externalExtension as string) : getArgumentFromExternalExtensionOption(externalExtension)}`
+    : "";
+
+  const templateDescriptors: TemplateDescriptor[] = [
+    ...collectTemplateDescriptors(paths.base, "base"),
+    ...collectTemplateDescriptors(paths.solidityFramework, `extension ${solidityFramework}`),
+    ...collectTemplateDescriptors(paths.externalExtension, externalExtensionSource),
+    ...collectTemplateDescriptors(paths.exampleContracts, `example-contracts ${solidityFramework}`),
+  ];
+
+  await Promise.all(
+    templateDescriptors.map(async templateFileDescriptor => {
+      const templateTargetName = templateFileDescriptor.path.match(isTemplateRegex)?.[1] as string;
+
+      const argsPath = templateFileDescriptor.relativePath.replace(isTemplateRegex, `${templateTargetName}.args.`);
+
+      // args files are looked up in the same sources as the templates (base never has args)
+      const argsFileUrls = [
+        collectArgsFileUrl(paths.solidityFramework, argsPath),
+        collectArgsFileUrl(paths.exampleContracts, argsPath),
+        collectArgsFileUrl(paths.externalExtension, argsPath),
+      ].filter((url): url is string => url !== null);
+
+      const args = await Promise.all(
+        argsFileUrls.map(async argsFileUrl => (await import(argsFileUrl)) as Record<string, any>),
+      );
+
+      const fileTemplate = (await import(templateFileDescriptor.fileUrl)).default as (
+        args: Record<string, string[]>,
+      ) => string;
+
+      if (!fileTemplate) {
+        throw new Error(
+          `Template ${templateTargetName} from ${templateFileDescriptor.source} doesn't have a default export`,
+        );
+      }
+      if (typeof fileTemplate !== "function") {
+        throw new Error(
+          `Template ${templateTargetName} from ${templateFileDescriptor.source} is not exporting a function by default`,
+        );
+      }
+
+      const allKeys = [...new Set(args.flatMap(Object.keys))];
+
+      const freshArgs: { [key: string]: string[] } = Object.fromEntries(
+        allKeys.map(key => [
+          key, // INFO: key for the freshArgs object
+          [], // INFO: initial value for the freshArgs object
+        ]),
+      );
+
+      const combinedArgs = args.reduce<typeof freshArgs>((accumulated, arg) => {
+        Object.entries(arg).map(([key, value]) => {
+          accumulated[key]?.push(value);
+        });
+        return accumulated;
+      }, freshArgs);
+
+      const globalArgs = {
+        solidityFramework: [solidityFramework || GLOBAL_ARGS_DEFAULTS.solidityFramework],
+      };
+
+      const output = fileTemplate({ ...combinedArgs, ...globalArgs });
+
+      const targetPath = path.join(
+        targetDir,
+        templateFileDescriptor.relativePath.split(templateTargetName)[0],
+        templateTargetName,
+      );
+      fs.writeFileSync(targetPath, output);
+
+      if (isDev) {
+        const hasCombinedArgs = Object.keys(combinedArgs).length > 0;
+        const hasArgsPaths = argsFileUrls.length > 0;
+        const devOutput = `--- TEMPLATE FILE
+templates/${templateFileDescriptor.source}${templateFileDescriptor.relativePath}
+
+
+--- ARGS FILES
+${
+  hasArgsPaths
+    ? argsFileUrls.map(url => `\t- ${url.split("templates")[1] || url.split("externalExtensions")[1]}`).join("\n")
+    : "(no args files writing to the template)"
+}
+
+
+--- RESULTING ARGS
+${
+  hasCombinedArgs
+    ? Object.entries(combinedArgs)
+        .map(([argName, argValue]) => `\t- ${argName}:\t[${argValue.join(",")}]`)
+        // TODO improvement: figure out how to add the values added by each args file
+        .join("\n")
+    : "(no args sent for the template)"
+}
+`;
+        fs.writeFileSync(`${targetPath}.dev`, devOutput);
+      }
+    }),
+  );
+};
+
+const setUpExternalExtensionFiles = async (options: Options, tmpDir: string) => {
+  // 1. Create tmp directory to clone external extension
+  await fs.promises.mkdir(tmpDir);
+
+  const { repository, branch } = options.externalExtension as ExternalExtension;
+
+  // 2. Clone external extension
+  if (branch) {
+    await execa("git", ["clone", "--branch", branch, repository, tmpDir], {
+      cwd: tmpDir,
+    });
+  } else {
+    await execa("git", ["clone", repository, tmpDir], { cwd: tmpDir });
+  }
+};
+
+export async function copyTemplateFiles(options: Options, templateDir: string, targetDir: string) {
+  const copyOrLink: CopyOrLink = options.dev ? link : copy;
+  const basePath = path.join(templateDir, BASE_DIR);
+  const tmpDir = path.join(targetDir, EXTERNAL_EXTENSION_TMP_DIR);
+
+  // 1. Copy base template to target directory
+  await copyBaseFiles(basePath, targetDir, options, copyOrLink);
+
+  // 2. Copy solidity framework folder
+  const solidityFrameworkPath = options.solidityFramework
+    ? getSolidityFrameworkPath(options.solidityFramework, templateDir)
+    : null;
+  if (solidityFrameworkPath) {
+    await copyExtensionFiles(options, solidityFrameworkPath, targetDir, copyOrLink);
+  }
+
+  const exampleContractsPath = options.solidityFramework
+    ? path.resolve(templateDir, EXAMPLE_CONTRACTS_DIR, options.solidityFramework)
+    : null;
+
+  // 3. Set up external extension if needed
+  const externalExtensionPath = getExternalExtensionPath(options, templateDir, targetDir);
+  if (options.externalExtension && externalExtensionPath) {
+    if (!options.dev) {
+      await setUpExternalExtensionFiles(options, tmpDir);
+    }
+
+    if (options.solidityFramework) {
+      const externalExtensionSolidityPath = path.join(
+        externalExtensionPath,
+        "packages",
+        options.solidityFramework,
+        "contracts",
+      );
+      // if external extension does not have solidity framework, we copy the example contracts
+      if (!fs.existsSync(externalExtensionSolidityPath) && exampleContractsPath) {
+        await copyExtensionFiles(options, exampleContractsPath, targetDir, copyOrLink);
+      }
+    }
+
+    await copyExtensionFiles(options, externalExtensionPath, targetDir, copyOrLink);
+  }
+
+  const shouldCopyExampleContracts = Boolean(
+    !options.externalExtension && options.solidityFramework && exampleContractsPath,
+  );
+  if (shouldCopyExampleContracts && exampleContractsPath) {
+    await copyExtensionFiles(options, exampleContractsPath, targetDir, copyOrLink);
+  }
+
+  // 4. Process templated files and generate output
+  await processTemplatedFiles(
+    options,
+    {
+      base: basePath,
+      solidityFramework: solidityFrameworkPath,
+      exampleContracts: shouldCopyExampleContracts ? exampleContractsPath : null,
+      externalExtension: externalExtensionPath,
+    },
+    targetDir,
+  );
+
+  // 5. Delete tmp directory
+  if (options.externalExtension && !options.dev) {
+    await fs.promises.rm(tmpDir, { recursive: true });
+  }
+
+  // 6. Initialize git repo to avoid husky error
+  await execa("git", ["init"], { cwd: targetDir });
+  await execa("git", ["checkout", "-b", "main"], { cwd: targetDir });
+}
