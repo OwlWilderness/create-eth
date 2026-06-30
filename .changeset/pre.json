@@ -1,0 +1,15 @@
+{
+  "mode": "pre",
+  "tag": "beta",
+  "initialVersions": {
+    "create-eth": "0.1.1"
+  },
+  "changesets": [
+    "cold-rings-sing",
+    "fast-suns-boil",
+    "nervous-cheetahs-deny",
+    "new-hounds-joke",
+    "strange-hounds-eat",
+    "twenty-avocados-share"
+  ]
+}
